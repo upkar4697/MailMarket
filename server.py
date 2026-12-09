@@ -352,8 +352,29 @@ def fetch_stream():
                 typ, _ = conn.select("INBOX", readonly=True)
                 if typ != "OK":
                     raise RuntimeError("Could not select INBOX.")
+                date_from, date_to = data.get("date_from"), data.get("date_to")
+                is_date_range = bool(date_from or date_to)
                 last_uid = int(account.get("last_uid", 0) or 0)
-                if last_uid:
+                if is_date_range:
+                    criteria = []
+                    if date_from:
+                        try:
+                            start_dt = datetime.strptime(date_from, "%Y-%m-%d")
+                        except ValueError:
+                            raise ValueError("Invalid date_from; expected YYYY-MM-DD.")
+                        criteria.extend(["SINCE", start_dt.strftime("%d-%b-%Y")])
+                    if date_to:
+                        try:
+                            end_dt = datetime.strptime(date_to, "%Y-%m-%d") + __import__("datetime").timedelta(days=1)
+                        except ValueError:
+                            raise ValueError("Invalid date_to; expected YYYY-MM-DD.")
+                        criteria.extend(["BEFORE", end_dt.strftime("%d-%b-%Y")])
+                    if not criteria:
+                        criteria = ["ALL"]
+                    typ, data_uids = conn.uid("search", None, *criteria)
+                    uids = (data_uids[0] or b"").split() if typ == "OK" else []
+                    uids = list(reversed(uids))
+                elif last_uid:
                     typ, data_uids = conn.uid("search", None, f"UID {last_uid + 1}:*")
                     uids = (data_uids[0] or b"").split() if typ == "OK" else []
                     uids = [u for u in uids if int(u) > last_uid]
@@ -361,7 +382,9 @@ def fetch_stream():
                     typ, data_uids = conn.uid("search", None, "ALL")
                     all_uids = (data_uids[0] or b"").split() if typ == "OK" else []
                     uids = list(reversed(all_uids))[:chunk_size]
-                uids = uids[:chunk_size]
+                # Date-range fetches can span many batches; each request remains capped at 100.
+                if not is_date_range:
+                    uids = uids[:chunk_size]
                 newest_uid = last_uid
                 for idx, uid in enumerate(uids, 1):
                     typ, fetched = conn.uid("fetch", uid, "(RFC822)")
@@ -369,13 +392,14 @@ def fetch_stream():
                         raw = next((item[1] for item in fetched if isinstance(item, tuple)), None)
                         if raw:
                             item = message_to_json(raw, account, uid.decode(errors="replace"))
-                            newest_uid = max(newest_uid, int(uid))
+                            if not is_date_range:
+                                newest_uid = max(newest_uid, int(uid))
                             if item.get("source") != "Klaviyo":
                                 percent = ((account_index + idx / max(1, len(uids))) / total) * 100
                                 yield json.dumps({"type":"email","email":item,"percent":percent,"detail":account["email"]}) + "\n"
                     percent = ((account_index + idx / max(1, len(uids))) / total) * 100
                     yield json.dumps({"type":"progress","percent":percent,"label":"Fetching messages","detail":f"{account['email']} · {idx}/{len(uids)} checked"}) + "\n"
-                if newest_uid:
+                if newest_uid and not is_date_range:
                     account["last_uid"] = newest_uid
                 account["status"] = "Connected"
                 account["last_sync"] = datetime.now(timezone.utc).isoformat()
