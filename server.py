@@ -1,6 +1,6 @@
 """
-AllMailSpot — Flask + IMAP backend.
-Credentials are kept only in process memory and are never returned by the API.
+MailMarket — stateless Flask + IMAP bridge.
+Account credentials are provided per request and are never stored server-side.
 Run locally with: python server.py
 """
 from __future__ import annotations
@@ -20,11 +20,21 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
+
+
+@app.after_request
+def add_privacy_headers(response):
+    # Prevent browsers and intermediary caches from retaining account/API responses.
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("mailmarket")
 
-# Deliberately in-memory: restart clears credentials and account state.
-ACCOUNTS: dict[str, dict] = {}
 MAX_CHUNK = 100
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -192,12 +202,13 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return jsonify(ok=True, service="MailMarket", configured_accounts=len(ACCOUNTS))
+    return jsonify(ok=True, service="MailMarket", storage="client-side", shared_accounts=False)
 
 
 @app.get("/api/accounts/status")
 def account_status():
-    return jsonify(accounts=[account_public(a) for a in ACCOUNTS.values()])
+    # Account data belongs to the visitor's browser; the server has no account registry.
+    return jsonify(accounts=[])
 
 
 @app.post("/api/test-account")
@@ -220,171 +231,79 @@ def test_account():
 
 @app.post("/api/accounts")
 def configure_accounts():
-    data = request.get_json(silent=True) or {}
-    action = data.get("action", "save")
-    if action == "delete":
-        account_id = str(data.get("id", ""))
-        if account_id not in ACCOUNTS:
-            return jsonify(error="Account not found."), 404
-        del ACCOUNTS[account_id]
-        return jsonify(ok=True)
-    try:
-        raw = data.get("account") or {}
-        account_id = str(raw.get("id") or "")
-        existing = ACCOUNTS.get(account_id) if account_id else None
-        clean = validate_account(raw, require_password=not bool(existing))
-        if existing and not clean["password"]:
-            clean["password"] = existing["password"]
-        clean["id"] = account_id if existing else uuid.uuid4().hex
-        clean["status"] = "Configured"
-        clean["last_sync"] = existing.get("last_sync") if existing else None
-        ACCOUNTS[clean["id"]] = clean
-        return jsonify(ok=True, account=account_public(clean))
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 400
+    return jsonify(error="Accounts are stored in your browser. Please update the app and add the account again."), 410
 
 
 @app.post("/api/fetch-chunk")
 def fetch_chunk():
-    data = request.get_json(silent=True) or {}
-    ids = data.get("account_ids") or list(ACCOUNTS.keys())
-    if not isinstance(ids, list) or len(ids) > 50:
-        return jsonify(error="account_ids must be a list of at most 50 accounts."), 400
-    try:
-        chunk_size = max(1, min(int(data.get("chunk_size", 7)), MAX_CHUNK))
-    except (TypeError, ValueError):
-        return jsonify(error="chunk_size must be an integer."), 400
-    mode = data.get("mode", "incremental")
-    if mode not in {"fresh", "incremental"}:
-        return jsonify(error="mode must be fresh or incremental."), 400
-    offsets = data.get("offsets") or {}
-    date_from, date_to = data.get("date_from"), data.get("date_to")
-    emails, statuses = [], []
-    for account_id in ids:
-        account = ACCOUNTS.get(str(account_id))
-        if not account:
-            statuses.append({"account_id": str(account_id), "error": "Account not configured."})
-            continue
-        conn = None
-        try:
-            conn = connect_account(account)
-            typ, _ = conn.select("INBOX", readonly=True)
-            if typ != "OK":
-                raise RuntimeError("Could not select INBOX.")
-            criteria = ["ALL"]
-            if date_from:
-                try:
-                    dt = datetime.strptime(date_from, "%Y-%m-%d")
-                    criteria = ["SINCE", dt.strftime("%d-%b-%Y")]
-                except ValueError:
-                    raise ValueError("Invalid date_from; expected YYYY-MM-DD.")
-            typ, data_uids = conn.search(None, *criteria)
-            if typ != "OK":
-                raise RuntimeError("IMAP search failed.")
-            uids = (data_uids[0] or b"").split()
-            if date_to:
-                # IMAP supports SINCE, not a strict BEFORE inclusive date filter.
-                end = datetime.strptime(date_to, "%Y-%m-%d")
-                uids = [u for u in uids]  # exact date filtering is applied after parsing
-            uids = list(reversed(uids))
-            try: offset = max(0, int(offsets.get(account["id"], 0)))
-            except (TypeError, ValueError): offset = 0
-            selected_uids = uids[offset:offset + chunk_size]
-            account_emails = []
-            for uid in selected_uids:
-                typ, fetched = conn.fetch(uid, "(RFC822)")
-                if typ != "OK" or not fetched:
-                    continue
-                raw = next((item[1] for item in fetched if isinstance(item, tuple)), None)
-                if not raw:
-                    continue
-                item = message_to_json(raw, account, uid.decode(errors="replace"))
-                if date_from and item["date"][:10] and item["date"][:10] < date_from:
-                    continue
-                if date_to and item["date"][:10] and item["date"][:10] > date_to:
-                    continue
-                account_emails.append(item)
-            emails.extend(account_emails)
-            next_offset = offset + len(selected_uids)
-            account["status"] = "Connected"
-            account["last_sync"] = datetime.now(timezone.utc).isoformat()
-            statuses.append({
-                "account_id": account["id"], "account_name": account["name"],
-                "fetched": len(account_emails), "next_offset": next_offset,
-                "has_more": next_offset < len(uids), "total_found": len(uids),
-                "status": "Connected"
-            })
-        except Exception as exc:
-            account["status"] = "Error"
-            statuses.append({"account_id": account["id"], "account_name": account["name"],
-                             "error": str(exc)[:300], "status": "Error"})
-        finally:
-            if conn:
-                try: conn.logout()
-                except Exception: pass
-    return jsonify(ok=True, emails=emails, statuses=statuses)
+    return jsonify(error="Use the stateless streaming endpoint."), 410
 
 
 
 @app.post("/api/fetch-stream")
 def fetch_stream():
-    """Stream new IMAP messages to the browser as newline-delimited JSON."""
+    """Stateless IMAP proxy. Credentials are supplied per request and never retained."""
     from flask import Response, stream_with_context
     data = request.get_json(silent=True) or {}
-    ids = data.get("account_ids") or list(ACCOUNTS.keys())
-    if not isinstance(ids, list) or len(ids) > 50:
-        return jsonify(error="account_ids must be a list of at most 50 accounts."), 400
+    raw_accounts = data.get("accounts")
+    if not isinstance(raw_accounts, list) or not raw_accounts or len(raw_accounts) > 10:
+        return jsonify(error="Provide between 1 and 10 accounts from this browser."), 400
     try:
         chunk_size = max(1, min(int(data.get("chunk_size", 100)), MAX_CHUNK))
     except (TypeError, ValueError):
         return jsonify(error="chunk_size must be an integer."), 400
+
+    # Validate all accounts before starting the stream. Nothing is written to disk or globals.
+    accounts_for_request = []
+    try:
+        for raw in raw_accounts:
+            clean = validate_account(raw)
+            clean["id"] = str(raw.get("id") or uuid.uuid4().hex)
+            clean["last_uid"] = max(0, int(raw.get("last_uid", 0) or 0))
+            accounts_for_request.append(clean)
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    date_from, date_to = data.get("date_from"), data.get("date_to")
+    # Validate date strings before streaming headers are sent.
+    try:
+        if date_from: datetime.strptime(date_from, "%Y-%m-%d")
+        if date_to: datetime.strptime(date_to, "%Y-%m-%d")
+        if date_from and date_to and date_from > date_to:
+            raise ValueError("Start date must not be after end date.")
+    except ValueError as exc:
+        return jsonify(error=f"Invalid date range: {exc}"), 400
+
     def generate():
-        total = max(1, len(ids))
-        for account_index, account_id in enumerate(ids):
-            account = ACCOUNTS.get(str(account_id))
-            if not account:
-                yield json.dumps({"type":"progress","percent":account_index/total*100,"label":"Skipping account","detail":"Account not configured"}) + "\n"
-                continue
+        total = max(1, len(accounts_for_request))
+        for account_index, account in enumerate(accounts_for_request):
             conn = None
             try:
                 yield json.dumps({"type":"progress","percent":account_index/total*100,"label":"Connecting to Yahoo","detail":account["email"]}) + "\n"
                 conn = connect_account(account)
                 typ, _ = conn.select("INBOX", readonly=True)
-                if typ != "OK":
-                    raise RuntimeError("Could not select INBOX.")
-                date_from, date_to = data.get("date_from"), data.get("date_to")
+                if typ != "OK": raise RuntimeError("Could not select INBOX.")
                 is_date_range = bool(date_from or date_to)
-                last_uid = int(account.get("last_uid", 0) or 0)
+                last_uid = account["last_uid"]
                 if is_date_range:
                     criteria = []
                     if date_from:
-                        try:
-                            start_dt = datetime.strptime(date_from, "%Y-%m-%d")
-                        except ValueError:
-                            raise ValueError("Invalid date_from; expected YYYY-MM-DD.")
-                        criteria.extend(["SINCE", start_dt.strftime("%d-%b-%Y")])
+                        criteria.extend(["SINCE", datetime.strptime(date_from, "%Y-%m-%d").strftime("%d-%b-%Y")])
                     if date_to:
-                        try:
-                            end_dt = datetime.strptime(date_to, "%Y-%m-%d") + __import__("datetime").timedelta(days=1)
-                        except ValueError:
-                            raise ValueError("Invalid date_to; expected YYYY-MM-DD.")
+                        from datetime import timedelta
+                        end_dt = datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
                         criteria.extend(["BEFORE", end_dt.strftime("%d-%b-%Y")])
-                    if not criteria:
-                        criteria = ["ALL"]
-                    typ, data_uids = conn.uid("search", None, *criteria)
-                    uids = (data_uids[0] or b"").split() if typ == "OK" else []
+                    typ, result = conn.uid("search", None, *criteria)
+                    uids = (result[0] or b"").split() if typ == "OK" else []
                     uids = list(reversed(uids))
                 elif last_uid:
-                    typ, data_uids = conn.uid("search", None, f"UID {last_uid + 1}:*")
-                    uids = (data_uids[0] or b"").split() if typ == "OK" else []
+                    typ, result = conn.uid("search", None, f"UID {last_uid + 1}:*")
+                    uids = (result[0] or b"").split() if typ == "OK" else []
                     uids = [u for u in uids if int(u) > last_uid]
                 else:
-                    typ, data_uids = conn.uid("search", None, "ALL")
-                    all_uids = (data_uids[0] or b"").split() if typ == "OK" else []
-                    uids = list(reversed(all_uids))[:chunk_size]
-                # Date-range fetches can span many batches; each request remains capped at 100.
-                if not is_date_range:
-                    uids = uids[:chunk_size]
+                    typ, result = conn.uid("search", None, "ALL")
+                    uids = list(reversed((result[0] or b"").split())) if typ == "OK" else []
+                uids = uids[:chunk_size]
                 newest_uid = last_uid
                 for idx, uid in enumerate(uids, 1):
                     typ, fetched = conn.uid("fetch", uid, "(RFC822)")
@@ -399,20 +318,15 @@ def fetch_stream():
                                 yield json.dumps({"type":"email","email":item,"percent":percent,"detail":account["email"]}) + "\n"
                     percent = ((account_index + idx / max(1, len(uids))) / total) * 100
                     yield json.dumps({"type":"progress","percent":percent,"label":"Fetching messages","detail":f"{account['email']} · {idx}/{len(uids)} checked"}) + "\n"
-                if newest_uid and not is_date_range:
-                    account["last_uid"] = newest_uid
-                account["status"] = "Connected"
-                account["last_sync"] = datetime.now(timezone.utc).isoformat()
-                yield json.dumps({"type":"account_done","percent":(account_index+1)/total*100,"label":"Account synced","detail":account["email"]}) + "\n"
+                yield json.dumps({"type":"account_done","percent":(account_index+1)/total*100,"label":"Account synced","detail":account["email"],"account_id":account["id"],"last_uid":newest_uid if not is_date_range else last_uid}) + "\n"
             except Exception as exc:
-                account["status"] = "Error"
                 yield json.dumps({"type":"progress","percent":(account_index+1)/total*100,"label":"Account error","detail":f"{account['email']}: {str(exc)[:200]}"}) + "\n"
             finally:
                 if conn:
                     try: conn.logout()
                     except Exception: pass
     return Response(stream_with_context(generate()), mimetype="application/x-ndjson",
-                    headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+                    headers={"Cache-Control":"no-store, no-cache, must-revalidate","Pragma":"no-cache","X-Accel-Buffering":"no"})
 
 @app.errorhandler(RequestEntityTooLarge)
 def too_large(_):
